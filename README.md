@@ -2,7 +2,12 @@
 
 ![Coil logo](images/coil-logo.svg)
 
-Coil is a Rattle project. The long-term goal is a web framework. This first version is a hello-world `main` so the toolchain is easy to learn.
+Coil is a [Rattle](https://github.com/anthropics/rattle) project. The long-term goal is a web framework. This first version is a hello-world `main` so the toolchain is easy to learn.
+
+Research preview. Not maintained and not accepting contributions.
+
+> [!WARNING]
+> Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
 
 Rattle runs only on x86-64 Linux. Edit here, then build and run on the `rattle-dev` instance.
 

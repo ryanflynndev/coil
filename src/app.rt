@@ -1,0 +1,113 @@
+//! Route registration and a sequential HTTP accept loop.
+
+use crate::http::{parse_request, ParseError, Request, Response, MAX_BODY_BYTES, MAX_HEADER_BYTES};
+use crate::json;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::vec::Vec;
+
+type Handler = fn(&Request) -> Response;
+
+struct Route {
+    method: String,
+    path: String,
+    handler: Handler,
+}
+
+pub struct App {
+    routes: Vec<Route>,
+}
+
+impl App {
+    pub fn new() -> Self {
+        Self { routes: Vec::new() }
+    }
+
+    pub fn get(&mut self, path: &str, handler: Handler) {
+        self.add("GET", path, handler);
+    }
+
+    pub fn post(&mut self, path: &str, handler: Handler) {
+        self.add("POST", path, handler);
+    }
+
+    fn add(&mut self, method: &str, path: &str, handler: Handler) {
+        self.routes.push(Route {
+            method: method.to_string(),
+            path: path.to_string(),
+            handler,
+        });
+    }
+
+    /// Exact method and path match, or 404.
+    pub fn dispatch(&self, request: &Request) -> Response {
+        for route in &self.routes {
+            if route.method == request.method && route.path == request.path {
+                return (route.handler)(request);
+            }
+        }
+        Response::json(404, br#"{"error":"not found"}"#)
+    }
+
+    #[unconfined]
+    pub fn listen(&self, port: u16) -> io::Result<()> {
+        let listener = TcpListener::bind(("0.0.0.0", port))?;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => self.serve(stream),
+                Err(_) => continue,
+            }
+        }
+    }
+
+    #[unconfined]
+    fn serve(&self, mut stream: TcpStream) {
+        let response = match read_request(&mut stream) {
+            Ok(request) => self.dispatch(&request),
+            Err(response) => response,
+        };
+        let bytes = response.serialize();
+        let _ = stream.write_all(&bytes);
+    }
+}
+
+#[unconfined]
+fn read_request(stream: &mut TcpStream) -> Result<Request, Response> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        match parse_request(&buf) {
+            Ok((request, _)) => return Ok(request),
+            Err(ParseError::BadRequest) => {
+                return Err(Response::json(400, br#"{"error":"bad request"}"#));
+            }
+            Err(ParseError::TooLarge) => {
+                return Err(Response::json(413, br#"{"error":"payload too large"}"#));
+            }
+            Err(ParseError::Incomplete) => {
+                if buf.len() >= MAX_HEADER_BYTES + MAX_BODY_BYTES {
+                    return Err(Response::json(413, br#"{"error":"payload too large"}"#));
+                }
+                match stream.read(&mut tmp) {
+                    Ok(0) => return Err(Response::json(400, br#"{"error":"bad request"}"#)),
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(_) => return Err(Response::json(400, br#"{"error":"bad request"}"#)),
+                }
+            }
+        }
+    }
+}
+
+#[never_panics]
+pub fn health(_request: &Request) -> Response {
+    Response::json(200, br#"{"status":"ok"}"#)
+}
+
+#[never_panics]
+pub fn echo(request: &Request) -> Response {
+    if json::is_json(&request.body) {
+        Response::json(200, &request.body)
+    } else {
+        Response::json(400, br#"{"error":"invalid json"}"#)
+    }
+}

@@ -1,32 +1,28 @@
-//! Prints `hello from coil`. The contracts claim that output.
+//! Sample Coil application: `GET /health` and `POST /echo`.
 
-#![never_panics]
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
 
+mod app;
+mod http;
+mod json;
+
+use app::App;
+use std::env;
 use std::io;
 
-const OUTPUT: u32 = 1;
-const GREETING: &[u8] = b"hello from coil\n";
-
-/// A write may take only some of the bytes.
-fn print(text: &[u8]) -> u8
-    requires io { [] ≡ io.old }
-    always io { specs.Own (specs.Printing text.now) io.log }
-    ensures io { specs.Exits text.now result io.new }
-{
-    let mut bytes = text;
-    while bytes.len() > 0 {
-        match io::write(OUTPUT, bytes) {
-            Ok(written) => bytes = bytes.split_at(written).1,
-            Err(_) => return 1,
-        }
+fn port() -> u16 {
+    let mut args = env::args();
+    let _ = args.next();
+    match args.next() {
+        Some(text) => text.as_str().parse().unwrap_or(8080),
+        None => 8080,
     }
-    0
 }
 
-#[never_panics]
-fn main() -> u8
-    always io { specs.Own (specs.Printing specs.greeting) io.log }
-    ensures io { specs.Exits specs.greeting result (specs.all_calls io.log) }
-{
-    print(GREETING)
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get("/health", app::health);
+    app.post("/echo", app::echo);
+    app.listen(port())
 }

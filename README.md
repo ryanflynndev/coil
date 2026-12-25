@@ -20,9 +20,16 @@ bazel run //:program
 
 The first standard-library build can take several minutes.
 
+## License
+
+Copyright 2026 Ryan Flynn
+
+Coil is released under the [Apache License 2.0](LICENSE).
+
 ## Layout
 
 - `src/main.rt` — program entry point
 - `BUILD.bazel` — `rattle_binary` target
 - `MODULE.bazel` — depends on the compiler checkout at `/home/ubuntu/rattle/rattle`
 - `images/coil-logo.svg` — project logo
+- `LICENSE` — Apache License 2.0

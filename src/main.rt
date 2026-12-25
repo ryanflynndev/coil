@@ -1,8 +1,32 @@
-#![dialect(Rust)]
+//! Prints `hello from coil`. The contracts claim that output.
 
-use std::io::{self, Write};
+#![never_panics]
 
-fn main() -> io::Result<()> {
-    io::stdout().write_all(b"hello from coil\n")?;
-    Ok(())
+use std::io;
+
+const OUTPUT: u32 = 1;
+const GREETING: &[u8] = b"hello from coil\n";
+
+/// A write may take only some of the bytes.
+fn print(text: &[u8]) -> u8
+    requires io { [] ≡ io.old }
+    always io { specs.Own (specs.Printing text.now) io.log }
+    ensures io { specs.Exits text.now result io.new }
+{
+    let mut bytes = text;
+    while bytes.len() > 0 {
+        match io::write(OUTPUT, bytes) {
+            Ok(written) => bytes = bytes.split_at(written).1,
+            Err(_) => return 1,
+        }
+    }
+    0
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Own (specs.Printing specs.greeting) io.log }
+    ensures io { specs.Exits specs.greeting result (specs.all_calls io.log) }
+{
+    print(GREETING)
 }

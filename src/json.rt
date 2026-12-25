@@ -1,0 +1,167 @@
+//! Bounded JSON validity check. This does not build a value tree.
+
+const MAX_DEPTH: usize = 32;
+
+/// True when `bytes` is one JSON value, with only surrounding whitespace.
+#[never_panics]
+pub fn is_json(bytes: &[u8]) -> bool {
+    let start = skip_ws(bytes, 0);
+    match parse_value(bytes, start, 0) {
+        Some(end) => skip_ws(bytes, end) == bytes.len(),
+        None => false,
+    }
+}
+
+#[never_panics]
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        match bytes.get(i) {
+            Some(b' ' | b'\t' | b'\n' | b'\r') => i = i.saturating_add(1usize),
+            _ => break,
+        }
+    }
+    i
+}
+
+#[never_panics]
+fn parse_value(bytes: &[u8], i: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    match bytes.get(i)? {
+        b'{' => parse_object(bytes, i.saturating_add(1usize), depth.saturating_add(1usize)),
+        b'[' => parse_array(bytes, i.saturating_add(1usize), depth.saturating_add(1usize)),
+        b'"' => parse_string(bytes, i.saturating_add(1usize)),
+        b't' => parse_literal(bytes, i, b"true"),
+        b'f' => parse_literal(bytes, i, b"false"),
+        b'n' => parse_literal(bytes, i, b"null"),
+        b'-' | b'0'..=b'9' => parse_number(bytes, i),
+        _ => None,
+    }
+}
+
+#[never_panics]
+fn parse_literal(bytes: &[u8], i: usize, literal: &[u8]) -> Option<usize> {
+    let end = i.saturating_add(literal.len());
+    if end > bytes.len() {
+        return None;
+    }
+    match bytes.get(i..end) {
+        Some(slice) if slice == literal => Some(end),
+        _ => None,
+    }
+}
+
+#[never_panics]
+fn parse_number(bytes: &[u8], mut i: usize) -> Option<usize> {
+    if bytes.get(i) == Some(&b'-') {
+        i = i.saturating_add(1usize);
+    }
+    match bytes.get(i)? {
+        b'0' => i = i.saturating_add(1usize),
+        b'1'..=b'9' => {
+            i = i.saturating_add(1usize);
+            while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                i = i.saturating_add(1usize);
+            }
+        }
+        _ => return None,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i = i.saturating_add(1usize);
+        if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i = i.saturating_add(1usize);
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i = i.saturating_add(1usize);
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i = i.saturating_add(1usize);
+        }
+        if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i = i.saturating_add(1usize);
+        }
+    }
+    Some(i)
+}
+
+#[never_panics]
+fn parse_string(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i < bytes.len() {
+        match bytes.get(i)? {
+            b'"' => return Some(i.saturating_add(1usize)),
+            b'\\' => {
+                i = i.saturating_add(1usize);
+                match bytes.get(i)? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        i = i.saturating_add(1usize)
+                    }
+                    b'u' => {
+                        i = i.saturating_add(1usize);
+                        for _ in 0..4 {
+                            match bytes.get(i)? {
+                                b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' => {
+                                    i = i.saturating_add(1usize)
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            b if *b < 0x20 => return None,
+            _ => i = i.saturating_add(1usize),
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn parse_array(bytes: &[u8], mut i: usize, depth: usize) -> Option<usize> {
+    i = skip_ws(bytes, i);
+    if bytes.get(i) == Some(&b']') {
+        return Some(i.saturating_add(1usize));
+    }
+    loop {
+        i = parse_value(bytes, skip_ws(bytes, i), depth)?;
+        i = skip_ws(bytes, i);
+        match bytes.get(i)? {
+            b',' => i = i.saturating_add(1usize),
+            b']' => return Some(i.saturating_add(1usize)),
+            _ => return None,
+        }
+    }
+}
+
+#[never_panics]
+fn parse_object(bytes: &[u8], mut i: usize, depth: usize) -> Option<usize> {
+    i = skip_ws(bytes, i);
+    if bytes.get(i) == Some(&b'}') {
+        return Some(i.saturating_add(1usize));
+    }
+    loop {
+        i = skip_ws(bytes, i);
+        if bytes.get(i) != Some(&b'"') {
+            return None;
+        }
+        i = parse_string(bytes, i.saturating_add(1usize))?;
+        i = skip_ws(bytes, i);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = parse_value(bytes, skip_ws(bytes, i.saturating_add(1usize)), depth)?;
+        i = skip_ws(bytes, i);
+        match bytes.get(i)? {
+            b',' => i = i.saturating_add(1usize),
+            b'}' => return Some(i.saturating_add(1usize)),
+            _ => return None,
+        }
+    }
+}

@@ -1,0 +1,334 @@
+//! HTTP/1.1 request parsing and response serialization for a small subset.
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const MAX_HEADER_BYTES: usize = 8 * 1024;
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct Header {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    #[never_panics]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        for header in &self.headers {
+            if header.name.as_str().eq_ignore_ascii_case(name) {
+                return Some(header.value.as_str());
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    #[never_panics]
+    pub fn new(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    #[never_panics]
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push(Header {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+        self
+    }
+
+    #[never_panics]
+    pub fn body_bytes(mut self, body: &[u8]) -> Self {
+        self.body = body.to_vec();
+        self
+    }
+
+    #[never_panics]
+    pub fn json(status: u16, body: &[u8]) -> Self {
+        Self::new(status)
+            .header("Content-Type", "application/json")
+            .body_bytes(body)
+    }
+
+    #[never_panics]
+    pub fn text(status: u16, body: &str) -> Self {
+        Self::new(status)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body_bytes(body.as_bytes())
+    }
+
+    /// Status line, headers, and body, with `Content-Length` and `Connection: close`.
+    #[never_panics]
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"HTTP/1.1 ");
+        out.extend_from_slice(self.status.to_string().as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(reason(self.status).as_bytes());
+        out.extend_from_slice(b"\r\n");
+
+        let mut saw_content_type = false;
+        for header in &self.headers {
+            if header.name.as_str().eq_ignore_ascii_case("Content-Length")
+                || header.name.as_str().eq_ignore_ascii_case("Connection")
+            {
+                continue;
+            }
+            if header.name.as_str().eq_ignore_ascii_case("Content-Type") {
+                saw_content_type = true;
+            }
+            if !is_token(header.name.as_str()) || has_break(header.value.as_str()) {
+                continue;
+            }
+            out.extend_from_slice(header.name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(header.value.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        if !saw_content_type {
+            out.extend_from_slice(b"Content-Type: application/octet-stream\r\n");
+        }
+        out.extend_from_slice(b"Content-Length: ");
+        out.extend_from_slice(self.body.len().to_string().as_bytes());
+        out.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseError {
+    Incomplete,
+    BadRequest,
+    TooLarge,
+}
+
+/// Parse one request from `buf`. `Ok` includes the byte count consumed.
+#[never_panics]
+pub fn parse_request(buf: &[u8]) -> Result<(Request, usize), ParseError> {
+    let header_end = match find_header_end(buf) {
+        Some(end) => end,
+        None => {
+            if buf.len() > MAX_HEADER_BYTES {
+                return Err(ParseError::TooLarge);
+            }
+            return Err(ParseError::Incomplete);
+        }
+    };
+    if header_end > MAX_HEADER_BYTES {
+        return Err(ParseError::TooLarge);
+    }
+
+    let header_bytes = buf.get(..header_end).ok_or(ParseError::BadRequest)?;
+    let header_text = std::str::from_utf8(header_bytes).map_err(|_| ParseError::BadRequest)?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().ok_or(ParseError::BadRequest)?;
+    let (method, path) = parse_request_line(request_line)?;
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        headers.push(parse_header(line)?);
+    }
+
+    if has_header(&headers, "Transfer-Encoding") {
+        return Err(ParseError::BadRequest);
+    }
+
+    let content_length = match content_length(&headers)? {
+        Some(length) => length,
+        None => 0,
+    };
+    if content_length > MAX_BODY_BYTES {
+        return Err(ParseError::TooLarge);
+    }
+
+    let body_start = header_end;
+    let body_end = body_start.saturating_add(content_length);
+    if buf.len() < body_end {
+        return Err(ParseError::Incomplete);
+    }
+    let body = buf
+        .get(body_start..body_end)
+        .ok_or(ParseError::BadRequest)?
+        .to_vec();
+
+    Ok((
+        Request {
+            method,
+            path,
+            headers,
+            body,
+        },
+        body_end,
+    ))
+}
+
+#[never_panics]
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while usize::saturating_add(i, 3usize) < buf.len() {
+        if buf.get(i) == Some(&b'\r')
+            && buf.get(i.saturating_add(1usize)) == Some(&b'\n')
+            && buf.get(i.saturating_add(2usize)) == Some(&b'\r')
+            && buf.get(i.saturating_add(3usize)) == Some(&b'\n')
+        {
+            return Some(i.saturating_add(4usize));
+        }
+        i = i.saturating_add(1usize);
+    }
+    None
+}
+
+#[never_panics]
+fn parse_request_line(line: &str) -> Result<(String, String), ParseError> {
+    let mut parts = line.split(' ');
+    let method = parts.next().ok_or(ParseError::BadRequest)?;
+    let target = parts.next().ok_or(ParseError::BadRequest)?;
+    let version = parts.next().ok_or(ParseError::BadRequest)?;
+    if parts.next().is_some() {
+        return Err(ParseError::BadRequest);
+    }
+    if method.is_empty() || !method.bytes().all(is_ascii_uppercase) {
+        return Err(ParseError::BadRequest);
+    }
+    if target.is_empty() || !target.starts_with('/') || target.bytes().any(|b| b <= 0x20) {
+        return Err(ParseError::BadRequest);
+    }
+    if version != "HTTP/1.0" && version != "HTTP/1.1" {
+        return Err(ParseError::BadRequest);
+    }
+    let path = match target.split_once('?') {
+        Some((path, _)) => path,
+        None => target,
+    };
+    if path.is_empty() {
+        return Err(ParseError::BadRequest);
+    }
+    Ok((method.to_string(), path.to_string()))
+}
+
+#[never_panics]
+fn parse_header(line: &str) -> Result<Header, ParseError> {
+    let (name, value) = line.split_once(':').ok_or(ParseError::BadRequest)?;
+    if name.is_empty() || !is_token(name) {
+        return Err(ParseError::BadRequest);
+    }
+    let value = value.trim();
+    if has_break(value) {
+        return Err(ParseError::BadRequest);
+    }
+    Ok(Header {
+        name: name.to_string(),
+        value: value.to_string(),
+    })
+}
+
+#[never_panics]
+fn has_header(headers: &[Header], name: &str) -> bool {
+    headers
+        .iter()
+        .any(|header| header.name.as_str().eq_ignore_ascii_case(name))
+}
+
+#[never_panics]
+fn content_length(headers: &[Header]) -> Result<Option<usize>, ParseError> {
+    let mut found = None;
+    for header in headers {
+        if !header.name.as_str().eq_ignore_ascii_case("Content-Length") {
+            continue;
+        }
+        if found.is_some() {
+            return Err(ParseError::BadRequest);
+        }
+        if header.value.is_empty() || !header.value.as_str().bytes().all(is_ascii_digit) {
+            return Err(ParseError::BadRequest);
+        }
+        let length = header
+            .value
+            .as_str()
+            .parse::<usize>()
+            .map_err(|_| ParseError::BadRequest)?;
+        found = Some(length);
+    }
+    Ok(found)
+}
+
+#[never_panics]
+fn is_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            is_ascii_alphanumeric(b)
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+#[never_panics]
+fn has_break(value: &str) -> bool {
+    value.bytes().any(|b| b == b'\r' || b == b'\n')
+}
+
+#[never_panics]
+fn is_ascii_uppercase(b: u8) -> bool {
+    b >= b'A' && b <= b'Z'
+}
+
+#[never_panics]
+fn is_ascii_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+#[never_panics]
+fn is_ascii_alphanumeric(b: u8) -> bool {
+    is_ascii_uppercase(b) || (b >= b'a' && b <= b'z') || is_ascii_digit(b)
+}
+
+#[never_panics]
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        _ => "OK",
+    }
+}
